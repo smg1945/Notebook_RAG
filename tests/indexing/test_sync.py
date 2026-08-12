@@ -1,7 +1,7 @@
 import pytest
 
 from notebook_rag.indexing.embedder import FakeEmbedder
-from notebook_rag.indexing.sync import create_notebook, sync
+from notebook_rag.indexing.sync import IndexConfigMismatch, create_notebook, sync
 from notebook_rag.indexing.vectors import VectorStore
 from notebook_rag.ingest import extract
 from notebook_rag.ingest.base import CorruptFile
@@ -238,3 +238,203 @@ def test_corrupt_file_error_is_stored(env):
 
     assert report.failed == 1
     assert _status(conn, "a.txt")[1] == "읽기 실패"
+
+
+# --- 인덱스 설정 지문 -------------------------------------------------------
+
+
+def _config(conn, notebook_id: int) -> tuple:
+    row = conn.execute(
+        "SELECT embedder_name, embedding_dim, chunk_size, chunk_overlap"
+        " FROM notebooks WHERE id = ?",
+        (notebook_id,),
+    ).fetchone()
+    return tuple(row)
+
+
+def test_first_sync_records_the_index_config(env):
+    conn, vectors, docs, nb = env
+    assert _config(conn, nb) == (None, None, None, None)
+    (docs / "a.txt").write_text("body", encoding="utf-8")
+
+    sync(conn, nb, vectors)
+
+    assert _config(conn, nb) == ("fake", 64, 800, 120)
+
+
+def test_matching_config_proceeds_normally(env):
+    conn, vectors, docs, nb = env
+    (docs / "a.txt").write_text("body", encoding="utf-8")
+    sync(conn, nb, vectors)
+
+    (docs / "b.txt").write_text("another body", encoding="utf-8")
+    report = sync(conn, nb, vectors)
+
+    assert report.new == 1
+
+
+def test_different_embedder_after_fake_run_raises_instead_of_no_op(env, tmp_path):
+    """--fake-embedder로 채운 인덱스를 진짜 임베더가 조용히 이어받으면 안 된다."""
+    conn, vectors, docs, nb = env
+    (docs / "a.txt").write_text("body", encoding="utf-8")
+    sync(conn, nb, vectors)
+
+    other = VectorStore(tmp_path / "chroma2", FakeEmbedder(dimension=32))
+    with pytest.raises(IndexConfigMismatch) as excinfo:
+        sync(conn, nb, other)
+
+    message = str(excinfo.value)
+    assert "fake" in message and "64" in message and "32" in message
+    # 설정은 덮어써지지 않았다
+    assert _config(conn, nb) == ("fake", 64, 800, 120)
+
+
+def test_changed_chunk_size_raises(env):
+    conn, vectors, docs, nb = env
+    (docs / "a.txt").write_text("body", encoding="utf-8")
+    sync(conn, nb, vectors)
+
+    with pytest.raises(IndexConfigMismatch, match="청크"):
+        sync(conn, nb, vectors, chunk_size=400)
+
+
+def test_reindex_recovers_from_config_mismatch(env):
+    conn, vectors, docs, nb = env
+    (docs / "a.txt").write_text("a" * 2000, encoding="utf-8")
+    sync(conn, nb, vectors)
+    chunks_before = _chunk_count(conn)
+    assert chunks_before > 1
+
+    report = sync(conn, nb, vectors, chunk_size=400, chunk_overlap=40, reindex=True)
+
+    assert report.new == 1  # 변경 없음이 아니라 전부 재처리
+    assert _config(conn, nb) == ("fake", 64, 400, 40)
+    # 옛 청크가 남았다면 총량이 새 설정의 결과보다 커진다
+    lengths = [
+        len(r["text"]) for r in conn.execute("SELECT text FROM chunks ORDER BY ord")
+    ]
+    assert _chunk_count(conn) == len(lengths) > chunks_before
+    assert max(lengths) <= 400
+    assert _status(conn, "a.txt")[0] == "ok"
+    # 새 설정이 기록됐으니 다음 실행은 그냥 통과한다
+    assert sync(conn, nb, vectors, chunk_size=400, chunk_overlap=40).new == 0
+
+
+def test_reindex_reprocesses_even_when_nothing_changed(env):
+    conn, vectors, docs, nb = env
+    (docs / "a.txt").write_text("body", encoding="utf-8")
+    sync(conn, nb, vectors)
+
+    report = sync(conn, nb, vectors, reindex=True)
+
+    assert report.new == 1
+    assert _chunk_count(conn) == 1
+
+
+def test_reindex_drops_vectors_of_files_that_disappeared(env):
+    conn, vectors, docs, nb = env
+    target = docs / "a.txt"
+    target.write_text("moray radiant energy", encoding="utf-8")
+    sync(conn, nb, vectors)
+
+    target.unlink()
+    sync(conn, nb, vectors, reindex=True)
+
+    assert _chunk_count(conn) == 0
+    assert vectors.query("moray radiant energy", k=5) == []
+
+
+# --- 실패 격리 --------------------------------------------------------------
+
+
+class _ExplodingEmbedder(FakeEmbedder):
+    """특정 본문에서만 터지는 임베더. 지문은 FakeEmbedder와 같게 유지한다."""
+
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        if any("EXPLODE" in text for text in texts):
+            raise RuntimeError("임베딩 백엔드 실패")
+        return super().embed(texts)
+
+
+def test_embedding_failure_is_isolated_and_batch_continues(tmp_path):
+    conn = connect(tmp_path / "notebook.db")
+    vectors = VectorStore(tmp_path / "chroma", _ExplodingEmbedder())
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    nb = create_notebook(conn, "nb", [str(docs)])
+    try:
+        # 정렬 순서상 a가 먼저 처리된다. 예전에는 여기서 배치 전체가 죽었다.
+        (docs / "a_boom.txt").write_text("EXPLODE now", encoding="utf-8")
+        (docs / "b_good.txt").write_text("평범한 본문", encoding="utf-8")
+
+        report = sync(conn, nb, vectors)
+
+        assert report.failed == 1 and report.new == 1
+        status, error = _status(conn, "a_boom.txt")
+        assert status == "failed"
+        assert "임베딩 백엔드 실패" in error
+        assert _status(conn, "b_good.txt")[0] == "ok"
+        # 실패한 소스의 청크는 남기지 않는다
+        assert _chunk_count(conn) == 1
+    finally:
+        conn.close()
+
+
+def test_sqlite_failure_in_one_source_does_not_abort_the_batch(env):
+    conn, vectors, docs, nb = env
+    (docs / "a.txt").write_text("body", encoding="utf-8")
+    (docs / "b.txt").write_text("body", encoding="utf-8")
+
+    def flaky_extract(path):
+        if path.name == "a.txt":
+            raise ValueError("추출과 무관한 내부 오류")
+        return extract(path)
+
+    report = sync(conn, nb, vectors, extract_fn=flaky_extract)
+
+    assert report.failed == 1 and report.new == 1
+    assert _status(conn, "b.txt")[0] == "ok"
+
+
+# --- 텍스트가 없는 소스 -----------------------------------------------------
+
+
+def test_source_without_any_text_is_skipped_not_ok(env):
+    conn, vectors, docs, nb = env
+    (docs / "blank.txt").write_text("   \n\n  \t ", encoding="utf-8")
+
+    report = sync(conn, nb, vectors)
+
+    assert report.new == 0
+    assert report.skipped == 1
+    status, error = _status(conn, "blank.txt")
+    assert status == "skipped"
+    assert "텍스트가 없습니다" in error
+    assert _chunk_count(conn) == 0
+
+
+# --- 부분 추출 --------------------------------------------------------------
+
+
+def test_partially_scanned_pdf_is_indexed_with_a_note(env, make_pdf, filler):
+    conn, vectors, docs, nb = env
+    partial = make_pdf("mixed.pdf", [filler, "", ""])
+    partial.rename(docs / "mixed.pdf")
+
+    report = sync(conn, nb, vectors)
+
+    assert report.new == 1
+    status, error = _status(conn, "mixed.pdf")
+    assert status == "ok"
+    assert error == "전체 3페이지 중 1페이지만 텍스트 추출됨"
+    assert _chunk_count(conn) > 0
+
+
+def test_fully_text_pdf_has_no_note(env, make_pdf, filler):
+    conn, vectors, docs, nb = env
+    full = make_pdf("full.pdf", [filler, filler])
+    full.rename(docs / "full.pdf")
+
+    sync(conn, nb, vectors)
+
+    assert _status(conn, "full.pdf") == ("ok", None)

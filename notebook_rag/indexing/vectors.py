@@ -17,7 +17,7 @@ class VectorStore:
         self._collection = client.get_or_create_collection(
             _COLLECTION, metadata={"hnsw:space": "cosine"}
         )
-        self._embedder = embedder
+        self.embedder = embedder  # sync가 인덱스 지문을 읽는 통로
 
     def add(self, chunks: list[Chunk]) -> None:
         if not chunks:
@@ -27,7 +27,7 @@ class VectorStore:
                 raise ValueError("VectorStore.add에는 id가 채워진 Chunk가 필요합니다")
         self._collection.upsert(
             ids=[str(c.id) for c in chunks],
-            embeddings=self._embedder.embed([c.text for c in chunks]),
+            embeddings=self.embedder.embed([c.text for c in chunks]),
             metadatas=[{"source_id": c.source_id} for c in chunks],
         )
 
@@ -38,7 +38,7 @@ class VectorStore:
         if self._collection.count() == 0:
             return []
         result = self._collection.query(
-            query_embeddings=self._embedder.embed([text]),
+            query_embeddings=self.embedder.embed([text]),
             n_results=min(k, self._collection.count()),
         )
         return list(zip(

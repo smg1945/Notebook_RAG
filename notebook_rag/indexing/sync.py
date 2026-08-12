@@ -1,5 +1,6 @@
 """인덱싱 오케스트레이션. 소스 단위 멱등 갱신과 실패 격리를 책임진다."""
 
+import contextlib
 import sqlite3
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -11,7 +12,20 @@ from notebook_rag.indexing.manifest import FileStat, SourceRow, detect_moves, di
 from notebook_rag.indexing.scanner import hash_file, scan_folders
 from notebook_rag.indexing.vectors import VectorStore
 from notebook_rag.ingest import extract
-from notebook_rag.ingest.base import ExtractionError, ScannedDocument
+from notebook_rag.ingest.base import ScannedDocument
+
+DEFAULT_CHUNK_SIZE = 800
+DEFAULT_CHUNK_OVERLAP = 120
+
+_CONFIG_COLUMNS = ("embedder_name", "embedding_dim", "chunk_size", "chunk_overlap")
+
+
+class IndexConfigMismatch(RuntimeError):
+    """현재 설정이 기존 인덱스를 만든 설정과 다르다.
+
+    그대로 진행하면 차원도 의미도 다른 벡터가 한 컬렉션에 섞여
+    검색이 조용히 망가진다. 그래서 진행하지 않고 멈춘다.
+    """
 
 
 def create_notebook(conn: sqlite3.Connection, name: str, folders: list[str]) -> int:
@@ -104,36 +118,113 @@ def _index_source(
     stat: FileStat,
     sha: str,
     extract_fn,
+    chunk_size: int,
+    chunk_overlap: int,
 ) -> SourceStatus:
     source_id = _ensure_source(conn, notebook_id, stat.path)
     _purge_chunks(conn, vectors, source_id)
 
     try:
         doc = extract_fn(Path(stat.path))
-    except ExtractionError as exc:
+        chunks = chunk_document(
+            doc.text,
+            doc.page_starts,
+            source_id=source_id,
+            size=chunk_size,
+            overlap=chunk_overlap,
+        )
+        if not chunks:
+            # 청크가 0개면 벡터도 0개다. ok로 세면 인덱싱된 척하는 빈 소스가 된다.
+            _commit_manifest(
+                conn, source_id, stat, sha,
+                SourceStatus.SKIPPED, "추출된 텍스트가 없습니다",
+            )
+            return SourceStatus.SKIPPED
+
+        stored = []
+        for chunk in chunks:
+            cursor = conn.execute(
+                "INSERT INTO chunks (source_id, ord, text, page_start, page_end)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (source_id, chunk.ord, chunk.text, chunk.page_start, chunk.page_end),
+            )
+            stored.append(replace(chunk, id=cursor.lastrowid))
+        conn.commit()
+        vectors.add(stored)
+    except Exception as exc:
+        # 추출뿐 아니라 임베딩·Chroma·sqlite 실패도 이 소스 하나로 가둔다.
+        # KeyboardInterrupt/SystemExit는 BaseException이라 여기 걸리지 않고
+        # 그대로 전파된다 — 크래시 복구 경로가 이에 의존한다.
         status = (
             SourceStatus.SKIPPED
             if isinstance(exc, ScannedDocument)
             else SourceStatus.FAILED
         )
+        # 중간까지 들어간 청크/벡터는 남기지 않는다
+        with contextlib.suppress(Exception):
+            _purge_chunks(conn, vectors, source_id)
         # 실패해도 stat을 기록해 매 실행마다 재시도하지 않는다
         _commit_manifest(conn, source_id, stat, sha, status, str(exc))
         return status
 
-    chunks = chunk_document(doc.text, doc.page_starts, source_id=source_id)
-    stored = []
-    for chunk in chunks:
-        cursor = conn.execute(
-            "INSERT INTO chunks (source_id, ord, text, page_start, page_end)"
-            " VALUES (?, ?, ?, ?, ?)",
-            (source_id, chunk.ord, chunk.text, chunk.page_start, chunk.page_end),
+    note = None
+    if doc.is_partial:
+        note = (
+            f"전체 {doc.page_count}페이지 중"
+            f" {doc.text_page_count}페이지만 텍스트 추출됨"
         )
-        stored.append(replace(chunk, id=cursor.lastrowid))
-    conn.commit()
-    vectors.add(stored)
-
-    _commit_manifest(conn, source_id, stat, sha, SourceStatus.OK)
+    _commit_manifest(conn, source_id, stat, sha, SourceStatus.OK, note)
     return SourceStatus.OK
+
+
+def _describe_config(config: tuple) -> str:
+    return (
+        f"임베더={config[0]}, 차원={config[1]},"
+        f" 청크={config[2]}/{config[3]}"
+    )
+
+
+def _ensure_config(
+    conn: sqlite3.Connection,
+    notebook_id: int,
+    config: tuple,
+    reindex: bool,
+) -> None:
+    """인덱스를 만든 설정과 현재 설정이 같은지 확인한다.
+
+    한 번도 인덱싱하지 않았거나 --reindex면 현재 설정을 기록하고 진행한다.
+    """
+    row = conn.execute(
+        f"SELECT {', '.join(_CONFIG_COLUMNS)} FROM notebooks WHERE id = ?",
+        (notebook_id,),
+    ).fetchone()
+    # 없는 노트북이면 예전처럼 조용히 아무것도 하지 않는다
+    stored = tuple(row[column] for column in _CONFIG_COLUMNS) if row else (None,) * 4
+
+    if reindex or all(value is None for value in stored):
+        conn.execute(
+            "UPDATE notebooks SET embedder_name = ?, embedding_dim = ?,"
+            " chunk_size = ?, chunk_overlap = ? WHERE id = ?",
+            (*config, notebook_id),
+        )
+        conn.commit()
+        return
+
+    if stored != config:
+        raise IndexConfigMismatch(
+            f"인덱스 설정이 다릅니다. 저장됨: {_describe_config(stored)}"
+            f" / 현재: {_describe_config(config)}"
+        )
+
+
+def _drop_all_sources(
+    conn: sqlite3.Connection, notebook_id: int, vectors: VectorStore
+) -> None:
+    """전체 재인덱싱. 소스 행과 벡터를 지워 평소 경로가 모두 신규로 보게 만든다."""
+    for row in _source_rows(conn, notebook_id):
+        vectors.delete_by_source(row.id)
+    conn.execute("DELETE FROM sources WHERE notebook_id = ?", (notebook_id,))
+    conn.commit()
 
 
 def sync(
@@ -141,7 +232,20 @@ def sync(
     notebook_id: int,
     vectors: VectorStore,
     extract_fn=extract,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+    chunk_overlap: int = DEFAULT_CHUNK_OVERLAP,
+    reindex: bool = False,
 ) -> SyncReport:
+    config = (
+        vectors.embedder.name,
+        vectors.embedder.dimension,
+        chunk_size,
+        chunk_overlap,
+    )
+    _ensure_config(conn, notebook_id, config, reindex)
+    if reindex:
+        _drop_all_sources(conn, notebook_id, vectors)
+
     report = SyncReport()
 
     files = scan_folders(_folders(conn, notebook_id))
@@ -169,7 +273,10 @@ def sync(
 
     for stat, is_new in work:
         sha = hashes.get(stat.path) or hash_file(stat.path)
-        status = _index_source(conn, vectors, notebook_id, stat, sha, extract_fn)
+        status = _index_source(
+            conn, vectors, notebook_id, stat, sha, extract_fn,
+            chunk_size, chunk_overlap,
+        )
         if status is SourceStatus.OK:
             if is_new:
                 report.new += 1
