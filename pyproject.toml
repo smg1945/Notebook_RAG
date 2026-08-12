@@ -1,0 +1,28 @@
+[project]
+name = "notebook-rag"
+version = "0.1.0"
+description = "노트북 단위 로컬 자료 RAG"
+requires-python = ">=3.11"
+dependencies = [
+    "pymupdf>=1.24",
+    "python-docx>=1.1",
+    "chromadb>=0.5",
+]
+
+[project.optional-dependencies]
+embeddings = ["sentence-transformers>=3.0"]
+dev = ["pytest>=8.0"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["notebook_rag*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "eval: 실제 임베딩 모델이 필요한 검색 품질 테스트 (기본 실행에서 제외)",
+]
+addopts = "-m 'not eval'"
