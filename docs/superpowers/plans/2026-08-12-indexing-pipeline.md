@@ -294,7 +294,10 @@ def test_chunk_spanning_page_boundary_records_both_pages():
 def test_chunk_fully_inside_second_page():
     text = "a" * 300
     chunks = chunk_document(text, [0, 150], source_id=7, size=100, overlap=0)
-    assert (chunks[1].page_start, chunks[1].page_end) == (2, 2)
+    # chunks[1]은 [100,200)이라 경계를 넘어 (1,2)다. [200,300)인 chunks[2]가
+    # 2페이지에 온전히 들어가는 첫 청크다.
+    assert (chunks[1].page_start, chunks[1].page_end) == (1, 2)
+    assert (chunks[2].page_start, chunks[2].page_end) == (2, 2)
 
 
 def test_overlap_produces_expected_windows():
