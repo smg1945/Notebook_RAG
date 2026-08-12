@@ -2074,6 +2074,7 @@ Expected: FAIL — `ModuleNotFoundError: No module named 'notebook_rag.cli'`
 """로컬 CLI. UI가 붙기 전까지 인덱싱을 확인하는 창구."""
 
 import argparse
+import sys
 from pathlib import Path
 
 from notebook_rag.indexing.embedder import Bge3Embedder, FakeEmbedder
@@ -2119,6 +2120,10 @@ def _print_problems(conn, notebook_id: int) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # 한국어 로케일 Windows 콘솔은 cp949라 출력에 쓰는 문자 일부가 인코딩되지 않는다.
+    # pytest의 캡처 객체는 reconfigure가 없을 수 있어 hasattr로 막는다.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     args = _build_parser().parse_args(argv)
     data_dir = Path(args.data_dir)
     conn = connect(data_dir / "notebook.db")
