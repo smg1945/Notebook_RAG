@@ -344,6 +344,36 @@ def test_reindex_drops_vectors_of_files_that_disappeared(env):
     assert vectors.query("moray radiant energy", k=5) == []
 
 
+def test_reindex_with_new_dimension_reuses_chroma_dir_and_succeeds(env, tmp_path):
+    """실전 재현: fake-embedder(64차원)로 채운 뒤 다른 차원 임베더로 재인덱싱한다.
+
+    Chroma 컬렉션은 첫 삽입에서 차원이 고정되고, 레코드를 모두 지워도
+    차원은 리셋되지 않는다. 같은 chroma 디렉터리를 재사용하는 이 테스트는
+    컬렉션을 임베더 차원별로 분리하지 않으면(변경 A) 재인덱싱이
+    "Collection expecting embedding with dimension of 64, got 128"로
+    실패하는 것을 그대로 재현한다.
+    """
+    conn, vectors, docs, nb = env
+    (docs / "a.txt").write_text("radiant moray energy device", encoding="utf-8")
+    sync(conn, nb, vectors)  # fake, dim=64로 최초 인덱싱
+
+    new_vectors = VectorStore(tmp_path / "chroma", FakeEmbedder(dimension=128))
+
+    # 그냥 index만 하면 설정 불일치로 막혀야 한다 (기존 동작, 회귀 확인)
+    with pytest.raises(IndexConfigMismatch):
+        sync(conn, nb, new_vectors)
+
+    report = sync(conn, nb, new_vectors, reindex=True)
+
+    assert report.new == 1
+    assert _status(conn, "a.txt")[0] == "ok"
+    assert _chunk_count(conn) == 1
+    hits = new_vectors.query("radiant moray energy device", k=5)
+    assert len(hits) == 1
+
+    assert _config(conn, nb) == ("fake", 128, 800, 120)
+
+
 # --- 실패 격리 --------------------------------------------------------------
 
 
@@ -376,6 +406,35 @@ def test_embedding_failure_is_isolated_and_batch_continues(tmp_path):
         assert _status(conn, "b_good.txt")[0] == "ok"
         # 실패한 소스의 청크는 남기지 않는다
         assert _chunk_count(conn) == 1
+    finally:
+        conn.close()
+
+
+class _AlwaysExplodingEmbedder(FakeEmbedder):
+    """모든 호출에서 터지는 임베더. 지문은 FakeEmbedder와 같게 유지한다."""
+
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        raise RuntimeError("임베딩 백엔드 완전 실패")
+
+
+def test_all_sources_failing_does_not_commit_a_false_fingerprint(tmp_path):
+    """모든 소스가 실패한 실행은 지문을 남기면 안 된다.
+
+    지문이 먼저 커밋되면, 이후 실행이 실제로는 아무것도 색인되지 않았는데도
+    설정이 일치한다는 이유로 게이트를 조용히 통과해 "변경 없음"을 보고한다.
+    """
+    conn = connect(tmp_path / "notebook.db")
+    vectors = VectorStore(tmp_path / "chroma", _AlwaysExplodingEmbedder())
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    nb = create_notebook(conn, "nb", [str(docs)])
+    try:
+        (docs / "a.txt").write_text("body", encoding="utf-8")
+
+        report = sync(conn, nb, vectors)
+
+        assert report.failed == 1 and report.new == 0
+        assert _config(conn, nb) == (None, None, None, None)
     finally:
         conn.close()
 

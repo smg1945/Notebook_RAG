@@ -184,15 +184,23 @@ def _describe_config(config: tuple) -> str:
     )
 
 
-def _ensure_config(
+def _check_config_gate(
     conn: sqlite3.Connection,
     notebook_id: int,
     config: tuple,
     reindex: bool,
 ) -> None:
-    """인덱스를 만든 설정과 현재 설정이 같은지 확인한다.
+    """인덱스를 만든 설정과 현재 설정이 같은지 확인만 한다. 쓰지는 않는다.
 
-    한 번도 인덱싱하지 않았거나 --reindex면 현재 설정을 기록하고 진행한다.
+    쓰기는 sync() 끝에서 실제로 작업이 성공한 뒤에만 일어난다 (아래
+    _commit_config 참고) — 여기서 미리 기록하면, 예를 들어 --reindex 뒤
+    모든 소스가 실패해도 DB는 한 번도 달성한 적 없는 설정을 달성했다고
+    주장하게 되고, 다음 실행은 그 거짓 지문과 설정이 일치한다는 이유로
+    게이트를 조용히 통과해 "변경 없음"을 보고한다.
+
+    한 번도 인덱싱하지 않았거나 --reindex면 통과시킨다. --reindex는 이번
+    실행에서 기존 소스를 모두 지우고 다시 채우는 중이므로, 아직 반영되지
+    않은 옛 지문과 비교해 막으면 안 된다.
     """
     row = conn.execute(
         f"SELECT {', '.join(_CONFIG_COLUMNS)} FROM notebooks WHERE id = ?",
@@ -202,12 +210,6 @@ def _ensure_config(
     stored = tuple(row[column] for column in _CONFIG_COLUMNS) if row else (None,) * 4
 
     if reindex or all(value is None for value in stored):
-        conn.execute(
-            "UPDATE notebooks SET embedder_name = ?, embedding_dim = ?,"
-            " chunk_size = ?, chunk_overlap = ? WHERE id = ?",
-            (*config, notebook_id),
-        )
-        conn.commit()
         return
 
     if stored != config:
@@ -215,6 +217,15 @@ def _ensure_config(
             f"인덱스 설정이 다릅니다. 저장됨: {_describe_config(stored)}"
             f" / 현재: {_describe_config(config)}"
         )
+
+
+def _commit_config(conn: sqlite3.Connection, notebook_id: int, config: tuple) -> None:
+    conn.execute(
+        "UPDATE notebooks SET embedder_name = ?, embedding_dim = ?,"
+        " chunk_size = ?, chunk_overlap = ? WHERE id = ?",
+        (*config, notebook_id),
+    )
+    conn.commit()
 
 
 def _drop_all_sources(
@@ -242,7 +253,7 @@ def sync(
         chunk_size,
         chunk_overlap,
     )
-    _ensure_config(conn, notebook_id, config, reindex)
+    _check_config_gate(conn, notebook_id, config, reindex)
     if reindex:
         _drop_all_sources(conn, notebook_id, vectors)
 
@@ -286,5 +297,12 @@ def sync(
             report.skipped += 1
         else:
             report.failed += 1
+
+    # 이번 실행에서 시도한 소스가 있는데 전부 실패했다면 지문을 남기지 않는다.
+    # 아무것도 이 설정으로 달성되지 않았으니, DB가 달성했다고 주장하면 안 된다.
+    attempted = len(work)
+    all_attempts_failed = attempted > 0 and report.failed == attempted
+    if not all_attempts_failed:
+        _commit_config(conn, notebook_id, config)
 
     return report
