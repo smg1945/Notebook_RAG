@@ -143,7 +143,7 @@ def test_one_bad_file_does_not_stop_the_batch(env):
     assert _status(conn, "good.txt")[0] == "ok"
 
 
-def test_crash_midway_leaves_no_orphan_chunks(env):
+def test_crash_before_any_insert_is_reprocessed_next_run(env):
     conn, vectors, docs, nb = env
     (docs / "a.txt").write_text("body", encoding="utf-8")
 
@@ -174,6 +174,47 @@ def test_crash_after_partial_insert_does_not_duplicate_chunks(env):
     sync(conn, nb, vectors)
 
     assert _chunk_count(conn) == count_after_clean_run
+
+
+def test_crash_while_reindexing_existing_file_leaves_no_orphans(env):
+    conn, vectors, docs, nb = env
+    target = docs / "a.txt"
+    target.write_text("a" * 2000, encoding="utf-8")
+    sync(conn, nb, vectors)
+    clean_count = _chunk_count(conn)
+    assert clean_count > 1  # 다중 청크라야 부분 삽입이 의미가 있다
+
+    target.write_text("b" * 2000, encoding="utf-8")
+
+    def exploding_extract(path):
+        raise KeyboardInterrupt("재인덱싱 중 중단")
+
+    with pytest.raises(KeyboardInterrupt):
+        sync(conn, nb, vectors, extract_fn=exploding_extract)
+
+    # 크래시 시점에 기존 청크는 이미 purge됐고 매니페스트는 커밋되지 않았다
+    assert _chunk_count(conn) == 0
+
+    report = sync(conn, nb, vectors, extract_fn=extract)
+
+    assert _chunk_count(conn) == clean_count
+    assert _status(conn, "a.txt")[0] == "ok"
+
+
+def test_vector_ids_pair_with_their_own_chunk_text(env):
+    conn, vectors, docs, nb = env
+    # 청크마다 뚜렷이 다른 본문이 들어가도록 충분히 길게 만든다
+    (docs / "a.txt").write_text("X" * 900 + "Y" * 900, encoding="utf-8")
+    sync(conn, nb, vectors)
+
+    rows = conn.execute(
+        "SELECT id, text FROM chunks ORDER BY ord"
+    ).fetchall()
+    assert len(rows) > 1
+
+    for row in rows:
+        hits = vectors.query(row["text"], k=1)
+        assert hits[0][0] == row["id"]
 
 
 def test_report_summary_line_reflects_run(env):
