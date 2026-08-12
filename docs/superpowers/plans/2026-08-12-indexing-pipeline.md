@@ -430,7 +430,7 @@ git commit -m "feat(core): 페이지 범위를 보존하는 청킹"
 `tests/conftest.py`:
 
 ```python
-import fitz
+import pymupdf
 import pytest
 
 
@@ -442,10 +442,10 @@ def make_pdf(tmp_path):
     """
 
     def _make(name: str, pages: list[str]):
-        doc = fitz.open()
+        doc = pymupdf.open()
         for body in pages:
             page = doc.new_page()
-            page.insert_textbox(fitz.Rect(50, 50, 550, 750), body, fontsize=11)
+            page.insert_textbox(pymupdf.Rect(50, 50, 550, 750), body, fontsize=11)
         path = tmp_path / name
         doc.save(path)
         doc.close()
@@ -578,7 +578,7 @@ class CorruptFile(ExtractionError):
 ```python
 from pathlib import Path
 
-import fitz
+import pymupdf
 
 from notebook_rag.ingest.base import (
     MIN_CHARS_PER_PAGE,
@@ -590,7 +590,7 @@ from notebook_rag.ingest.base import (
 
 def extract_pdf(path: Path) -> ExtractedDoc:
     try:
-        doc = fitz.open(path)
+        doc = pymupdf.open(path)
     except Exception as exc:
         raise CorruptFile(f"PDF를 열 수 없습니다: {exc}") from exc
 
