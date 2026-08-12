@@ -23,6 +23,49 @@ def _make_source(conn) -> int:
     return cur.lastrowid
 
 
+def test_old_schema_database_gains_index_config_columns(tmp_path):
+    """설정 지문 컬럼이 없던 시절의 DB도 connect()에서 올바르게 올라와야 한다."""
+    path = tmp_path / "old.db"
+    legacy = sqlite3.connect(path)
+    legacy.execute(
+        "CREATE TABLE notebooks ("
+        " id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE,"
+        " created_at TEXT NOT NULL)"
+    )
+    legacy.execute(
+        "INSERT INTO notebooks (name, created_at) VALUES ('nb', '2026-08-12')"
+    )
+    legacy.commit()
+    legacy.close()
+
+    upgraded = connect(path)
+    try:
+        columns = {
+            row["name"] for row in upgraded.execute("PRAGMA table_info(notebooks)")
+        }
+        assert {
+            "embedder_name",
+            "embedding_dim",
+            "chunk_size",
+            "chunk_overlap",
+        } <= columns
+        # 기존 행은 살아 있고 새 컬럼은 NULL = "아직 인덱싱한 적 없음"
+        row = upgraded.execute(
+            "SELECT name, embedder_name FROM notebooks"
+        ).fetchone()
+        assert row["name"] == "nb"
+        assert row["embedder_name"] is None
+    finally:
+        upgraded.close()
+
+
+def test_schema_upgrade_is_idempotent(tmp_path):
+    path = tmp_path / "twice.db"
+    connect(path).close()
+    second = connect(path)
+    second.close()
+
+
 def test_tables_exist(conn):
     names = {
         row["name"]

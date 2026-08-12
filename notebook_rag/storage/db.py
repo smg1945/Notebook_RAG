@@ -1,7 +1,7 @@
 import sqlite3
 from pathlib import Path
 
-from notebook_rag.storage.schema import SCHEMA
+from notebook_rag.storage.schema import ADDED_COLUMNS, SCHEMA
 
 
 class FTS5Unavailable(RuntimeError):
@@ -19,6 +19,17 @@ def _assert_fts5(conn: sqlite3.Connection) -> None:
         ) from exc
 
 
+def _add_missing_columns(conn: sqlite3.Connection) -> None:
+    """예전 스키마로 만들어진 DB에 나중에 생긴 컬럼을 덧붙인다. 멱등하다."""
+    for table, columns in ADDED_COLUMNS.items():
+        existing = {
+            row["name"] for row in conn.execute(f"PRAGMA table_info({table})")
+        }
+        for column, column_type in columns.items():
+            if column not in existing:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {column_type}")
+
+
 def connect(path: Path | str) -> sqlite3.Connection:
     """스키마를 보장하고 커넥션을 돌려준다."""
     path = Path(path)
@@ -28,5 +39,6 @@ def connect(path: Path | str) -> sqlite3.Connection:
     _assert_fts5(conn)
     conn.execute("PRAGMA foreign_keys = ON")
     conn.executescript(SCHEMA)
+    _add_missing_columns(conn)
     conn.commit()
     return conn
