@@ -1,3 +1,4 @@
+import docx
 import pymupdf
 import pytest
 
@@ -17,6 +18,29 @@ def make_pdf(tmp_path):
         path = tmp_path / name
         doc.save(path)
         doc.close()
+        return path
+
+    return _make
+
+
+@pytest.fixture
+def make_docx(tmp_path):
+    """문단 목록과 표(행×열 문자열)를 받아 실제 .docx 파일을 만든다.
+
+    PDF 픽스처와 같은 이유로 바이너리를 커밋하지 않고 매번 생성한다.
+    """
+
+    def _make(name: str, paragraphs=(), tables=()):
+        document = docx.Document()
+        for body in paragraphs:
+            document.add_paragraph(body)
+        for rows in tables:
+            table = document.add_table(rows=len(rows), cols=len(rows[0]))
+            for r, row in enumerate(rows):
+                for c, cell_text in enumerate(row):
+                    table.cell(r, c).text = cell_text
+        path = tmp_path / name
+        document.save(path)
         return path
 
     return _make
