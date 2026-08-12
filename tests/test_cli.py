@@ -43,6 +43,59 @@ def test_index_lists_problem_sources(tmp_path, capsys):
     assert "지원하지 않는 형식" in out
 
 
+def test_real_embedder_refuses_to_reuse_a_fake_index(tmp_path, capsys):
+    """--fake-embedder로 만든 인덱스를 진짜 임베더가 '변경 없음'으로 넘기면 안 된다."""
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "a.txt").write_text("radiant energy device", encoding="utf-8")
+    data = str(tmp_path / "data")
+    main(["--data-dir", data, "notebook", "create", "rex", str(docs)])
+    main(["--data-dir", data, "--fake-embedder", "index", "rex"])
+    capsys.readouterr()
+
+    # 진짜 임베더 경로. 설정 검사가 먼저라 모델을 내려받지 않는다.
+    exit_code = main(["--data-dir", data, "index", "rex"])
+
+    out = capsys.readouterr().out
+    assert exit_code == 1
+    assert "인덱스 설정이 다릅니다" in out
+    assert "--reindex" in out
+    assert "변경 없음" not in out
+
+
+def test_reindex_flag_reprocesses_everything(tmp_path, capsys):
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "a.txt").write_text("radiant energy device", encoding="utf-8")
+    data = str(tmp_path / "data")
+    main(["--data-dir", data, "notebook", "create", "rex", str(docs)])
+    main(["--data-dir", data, "--fake-embedder", "index", "rex"])
+    capsys.readouterr()
+
+    assert main(["--data-dir", data, "--fake-embedder", "index", "rex"]) == 0
+    assert "변경 없음" in capsys.readouterr().out
+
+    exit_code = main(["--data-dir", data, "--fake-embedder", "index", "rex", "--reindex"])
+
+    assert exit_code == 0
+    assert "신규 1" in capsys.readouterr().out
+
+
+def test_index_lists_partially_extracted_sources(tmp_path, capsys, make_pdf, filler):
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    make_pdf("mixed.pdf", [filler, "", ""]).rename(docs / "mixed.pdf")
+    data = str(tmp_path / "data")
+    main(["--data-dir", data, "notebook", "create", "rex", str(docs)])
+
+    main(["--data-dir", data, "--fake-embedder", "index", "rex"])
+
+    out = capsys.readouterr().out
+    assert "일부만 인덱싱된 파일" in out
+    assert "mixed.pdf" in out
+    assert "전체 3페이지 중 1페이지만 텍스트 추출됨" in out
+
+
 def test_index_unknown_notebook_returns_error(tmp_path, capsys):
     data = str(tmp_path / "data")
     assert main(["--data-dir", data, "--fake-embedder", "index", "nope"]) == 1
