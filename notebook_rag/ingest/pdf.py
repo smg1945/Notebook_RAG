@@ -33,11 +33,20 @@ def extract_pdf(path: Path) -> ExtractedDoc:
     if not page_starts:
         raise CorruptFile("페이지가 없습니다")
 
-    text = "".join(parts)
-    per_page = len(text) / len(page_starts)
-    if per_page < MIN_CHARS_PER_PAGE:
+    # 문서 전체 평균이 아니라 페이지별로 판정한다. 평균을 쓰면 앞부분만
+    # 텍스트인 400쪽 스캔본이 통째로 버려지고, 그 반대도 조용히 통과한다.
+    text_page_count = sum(
+        1 for part in parts if len(part.strip()) >= MIN_CHARS_PER_PAGE
+    )
+    if text_page_count == 0:
         raise ScannedDocument(
-            f"페이지당 평균 {per_page:.0f}자 — 스캔본으로 판정했습니다"
+            f"{len(page_starts)}페이지 모두 텍스트 레이어가 없습니다"
+            " — 스캔본으로 판정했습니다"
         )
 
-    return ExtractedDoc(text=text, page_starts=page_starts)
+    return ExtractedDoc(
+        text="".join(parts),
+        page_starts=page_starts,
+        page_count=len(page_starts),
+        text_page_count=text_page_count,
+    )

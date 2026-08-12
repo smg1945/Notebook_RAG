@@ -7,10 +7,21 @@ MIN_CHARS_PER_PAGE = 100
 
 @dataclass(frozen=True)
 class ExtractedDoc:
-    """text와, 각 페이지가 시작하는 문자 오프셋 목록."""
+    """text와, 각 페이지가 시작하는 문자 오프셋 목록.
+
+    text_page_count < page_count면 일부 페이지만 텍스트가 나온 부분 추출이다.
+    호출자가 이 사실을 사용자에게 알릴 수 있도록 결과에 담아 돌려준다.
+    페이지 개념이 없는 형식(txt/docx)은 기본값 1/1로 전체 추출을 뜻한다.
+    """
 
     text: str
     page_starts: list[int]
+    page_count: int = 1
+    text_page_count: int = 1
+
+    @property
+    def is_partial(self) -> bool:
+        return self.text_page_count < self.page_count
 
 
 class ExtractionError(Exception):
