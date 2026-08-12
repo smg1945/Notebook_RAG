@@ -294,7 +294,10 @@ def test_chunk_spanning_page_boundary_records_both_pages():
 def test_chunk_fully_inside_second_page():
     text = "a" * 300
     chunks = chunk_document(text, [0, 150], source_id=7, size=100, overlap=0)
-    assert (chunks[1].page_start, chunks[1].page_end) == (2, 2)
+    # chunks[1]은 [100,200)이라 경계를 넘어 (1,2)다. [200,300)인 chunks[2]가
+    # 2페이지에 온전히 들어가는 첫 청크다.
+    assert (chunks[1].page_start, chunks[1].page_end) == (1, 2)
+    assert (chunks[2].page_start, chunks[2].page_end) == (2, 2)
 
 
 def test_overlap_produces_expected_windows():
@@ -427,7 +430,7 @@ git commit -m "feat(core): 페이지 범위를 보존하는 청킹"
 `tests/conftest.py`:
 
 ```python
-import fitz
+import pymupdf
 import pytest
 
 
@@ -439,10 +442,10 @@ def make_pdf(tmp_path):
     """
 
     def _make(name: str, pages: list[str]):
-        doc = fitz.open()
+        doc = pymupdf.open()
         for body in pages:
             page = doc.new_page()
-            page.insert_textbox(fitz.Rect(50, 50, 550, 750), body, fontsize=11)
+            page.insert_textbox(pymupdf.Rect(50, 50, 550, 750), body, fontsize=11)
         path = tmp_path / name
         doc.save(path)
         doc.close()
@@ -575,7 +578,7 @@ class CorruptFile(ExtractionError):
 ```python
 from pathlib import Path
 
-import fitz
+import pymupdf
 
 from notebook_rag.ingest.base import (
     MIN_CHARS_PER_PAGE,
@@ -587,7 +590,7 @@ from notebook_rag.ingest.base import (
 
 def extract_pdf(path: Path) -> ExtractedDoc:
     try:
-        doc = fitz.open(path)
+        doc = pymupdf.open(path)
     except Exception as exc:
         raise CorruptFile(f"PDF를 열 수 없습니다: {exc}") from exc
 
@@ -1045,7 +1048,9 @@ def test_delete_by_source_removes_only_that_source(store):
 
 
 def test_delete_by_source_is_safe_when_nothing_matches(store):
+    store.add([_chunk(1, 10, "alpha text")])
     store.delete_by_source(999)
+    assert [chunk_id for chunk_id, _ in store.query("alpha text", k=5)] == [1]
 
 
 def test_query_on_empty_store_returns_nothing(store):
@@ -2069,6 +2074,7 @@ Expected: FAIL — `ModuleNotFoundError: No module named 'notebook_rag.cli'`
 """로컬 CLI. UI가 붙기 전까지 인덱싱을 확인하는 창구."""
 
 import argparse
+import sys
 from pathlib import Path
 
 from notebook_rag.indexing.embedder import Bge3Embedder, FakeEmbedder
@@ -2114,6 +2120,10 @@ def _print_problems(conn, notebook_id: int) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # 한국어 로케일 Windows 콘솔은 cp949라 출력에 쓰는 문자 일부가 인코딩되지 않는다.
+    # pytest의 캡처 객체는 reconfigure가 없을 수 있어 hasattr로 막는다.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     args = _build_parser().parse_args(argv)
     data_dir = Path(args.data_dir)
     conn = connect(data_dir / "notebook.db")
