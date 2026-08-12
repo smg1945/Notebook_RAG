@@ -1,6 +1,7 @@
 """로컬 CLI. UI가 붙기 전까지 인덱싱을 확인하는 창구."""
 
 import argparse
+import sys
 from pathlib import Path
 
 from notebook_rag.indexing.embedder import Bge3Embedder, FakeEmbedder
@@ -46,6 +47,9 @@ def _print_problems(conn, notebook_id: int) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+
     args = _build_parser().parse_args(argv)
     data_dir = Path(args.data_dir)
     conn = connect(data_dir / "notebook.db")
