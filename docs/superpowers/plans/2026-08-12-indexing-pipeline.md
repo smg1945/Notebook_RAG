@@ -1045,7 +1045,9 @@ def test_delete_by_source_removes_only_that_source(store):
 
 
 def test_delete_by_source_is_safe_when_nothing_matches(store):
+    store.add([_chunk(1, 10, "alpha text")])
     store.delete_by_source(999)
+    assert [chunk_id for chunk_id, _ in store.query("alpha text", k=5)] == [1]
 
 
 def test_query_on_empty_store_returns_nothing(store):
