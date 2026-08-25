@@ -1,30 +1,6 @@
-# Python
 __pycache__/
-*.py[cod]
-.venv/
-venv/
 *.egg-info/
-.pytest_cache/
-.coverage
-htmlcov/
-
-# Node
-node_modules/
-dist/
-.vite/
-
-# 앱 데이터 (로컬 인덱스 — 절대 커밋하지 않음)
-notebook.db
-notebook.db-*
-chroma/
-.models/
-
-# 환경
+data/
+.chroma/
+*.log
 .env
-.env.local
-
-# OS / 에디터
-Thumbs.db
-.DS_Store
-.vscode/
-.idea/
